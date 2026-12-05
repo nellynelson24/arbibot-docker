@@ -103,6 +103,14 @@ services:
       --rebalance-max-cost-bps 30 --skew-bps 15 --maker-net-secs 60
       --data-dir data/ab-arb-net60
 
+  ab-arb-topup:
+    <<: *dry
+    command: >-
+      bot dry-run --pair ARB/USDC --capital 200 --size 40 --min-bps 40
+      --maker --maker-size 20 --maker-min-bps 20 --sequential --trade-rebalance --lazy-rebalance
+      --rebalance-max-cost-bps 30 --skew-bps 15 --hedge-topup
+      --data-dir data/ab-arb-topup
+
   ab-switch:
     <<: *dry
     command: >-

@@ -83,6 +83,11 @@ pub struct Args {
     #[arg(long)]
     #[arg(help = "Wybór pary bez wymogu taniej trasy przelewu (salda wyrównuje handel)")]
     pub(super) switch_any_route: bool,
+    #[arg(long, default_value = "data")]
+    #[arg(
+        help = "Katalog danych skanera (okazje i symulacja makera) do wyboru pary, niezależny od --data-dir"
+    )]
+    pub(super) scanner_dir: PathBuf,
     #[arg(long)]
     #[arg(help = "Powiadomienia i komendy /stan, /stop przez Telegram")]
     pub(super) telegram: bool,
@@ -113,6 +118,11 @@ pub struct Args {
         help = "Na sucho: po wypełnieniu makera czekaj do N s na wypełnienie po przeciwnej stronie i zabezpieczaj na Bybit tylko różnicę; bez zabezpieczenia najwyżej jedno zlecenie maker"
     )]
     pub(super) maker_net_secs: Option<u64>,
+    #[arg(long)]
+    #[arg(
+        help = "Reszta wypełnienia makera poniżej minimum giełdy, gdy ma co najmniej połowę minimum, jest zabezpieczana od razu ilością podniesioną do minimum (nadwyżka wyrówna się przy następnym wypełnieniu)"
+    )]
+    pub(super) hedge_topup: bool,
     #[arg(long)]
     #[arg(
         help = "Ponawiaj zabezpieczenia makera także w pauzie i po zatrzymaniu (najwyżej co 10 s)"

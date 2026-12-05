@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::PathBuf;
 
 use account::{Bybit, Fees, Network, Okx};
 use anyhow::{Context, Result, bail};
@@ -23,8 +23,9 @@ pub(super) struct Pick {
     pub(super) profit: f64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Selection {
+    pub(super) scanner_dir: PathBuf,
     pub(super) size: f64,
     pub(super) min_bps: f64,
     pub(super) route_limit: f64,
@@ -35,6 +36,7 @@ pub(super) struct Selection {
 impl Selection {
     pub(super) fn of(args: &Args) -> Selection {
         Selection {
+            scanner_dir: args.scanner_dir.clone(),
             size: args.size,
             min_bps: args.min_bps,
             route_limit: MAX_ROUTE_COST * args.capital,
@@ -61,7 +63,7 @@ pub(super) async fn load_market(
         (Some(_), None) => None,
         _ => {
             let quote = fixed.as_ref().map(|(_, q)| q.as_str());
-            match picks(&args.data_dir, &selection, quote, http, accounts).await {
+            match picks(&selection, quote, http, accounts).await {
                 Ok((_, pick)) => pick,
                 Err(e) if fixed.is_some() => {
                     println!("Wybór pary nieudany ({e:#}); para zapasowa z --pair.");
@@ -151,7 +153,6 @@ pub(super) async fn load_pair(
 }
 
 pub(super) async fn picks(
-    data_dir: &Path,
     sel: &Selection,
     quote: Option<&str>,
     http: &reqwest::Client,
@@ -160,14 +161,14 @@ pub(super) async fn picks(
     let fee_bps = (Venue::Okx.taker_fee() + Venue::Bybit.taker_fee()) * 1e4;
     let ranked = match sel.maker {
         Some((hours, size)) => {
-            let mut ranked = selector::rank_maker(data_dir, now_ms(), hours, size);
+            let mut ranked = selector::rank_maker(&sel.scanner_dir, now_ms(), hours, size);
             for c in &mut ranked {
                 c.profit = per_review(c.profit, hours);
             }
             ranked
         }
         None => selector::rank(
-            data_dir,
+            &sel.scanner_dir,
             now_ms(),
             REVIEW_DAYS,
             fee_bps,
@@ -327,6 +328,26 @@ fn cheapest(okx: &[Network], bybit: &[Network]) -> Option<Route> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_selection_reads_scanner_data_outside_the_variant_data_dir() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let parse = |extra: &[&str]| {
+            let mut words = vec!["bot", "--switch", "--switch-maker-hours", "12"];
+            words.extend_from_slice(extra);
+            Selection::of(&Cli::try_parse_from(words).unwrap().args)
+        };
+        let variant = parse(&["--data-dir", "data/ab-switch"]);
+        assert_eq!(variant.scanner_dir, PathBuf::from("data"));
+        assert_eq!(variant.maker, Some((12.0, 10.0)));
+        let custom = parse(&["--data-dir", "data/ab-switch", "--scanner-dir", "/srv/scan"]);
+        assert_eq!(custom.scanner_dir, PathBuf::from("/srv/scan"));
+    }
 
     #[test]
     fn fee_scale_multiplies_maker_and_taker() {

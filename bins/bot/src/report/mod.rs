@@ -252,6 +252,9 @@ impl Run {
             if let Some(secs) = s["maker_net_secs"].as_f64() {
                 parts.push(format!("netowanie {secs} s"));
             }
+            if s["hedge_topup"] == true {
+                parts.push("reszty do minimum".to_owned());
+            }
         }
         if s["switch"] == true {
             let every = s["review_hours"].as_f64().unwrap_or(24.0);

@@ -20,6 +20,8 @@ const DEAD_MAN_SECS: u32 = 30;
 const DEAD_MAN_EVERY: Duration = Duration::from_secs(10);
 const RECONNECT: Duration = Duration::from_secs(2);
 const MAX_UNHEDGED: Duration = Duration::from_secs(60);
+const LEFTOVER_ALERT_AFTER: Duration = Duration::from_secs(300);
+const LEFTOVER_ALERT_VALUE: f64 = 1.0;
 const MAX_REJECTS: u32 = 5;
 const ID_PREFIX: &str = "fbm";
 const NO_ORDER: &str = "51603";
@@ -70,6 +72,8 @@ pub(super) struct LiveMaker {
     seq: u32,
     unhedged_since: [Option<Instant>; 2],
     unhedged_alerted: bool,
+    leftover_since: [Option<Instant>; 2],
+    leftover_alerted: [bool; 2],
 }
 
 impl LiveMaker {
@@ -202,6 +206,8 @@ impl Engine {
             seq: 0,
             unhedged_since: [None, None],
             unhedged_alerted: false,
+            leftover_since: [None, None],
+            leftover_alerted: [false; 2],
         });
         self.maker_events = Some(events_rx);
         self.reconcile_leftovers(&leftover_ids).await
@@ -517,6 +523,20 @@ impl Engine {
             live.last_dead_man = Instant::now();
         }
         let halted = self.halted.is_some();
+        let now = Instant::now();
+        let mut leftovers = Vec::new();
+        for i in 0..2 {
+            let value = mid.map_or(0.0, |mid| maker.unhedged[i] * mid);
+            if leftover_alert(
+                value,
+                min_notional,
+                &mut live.leftover_since[i],
+                &mut live.leftover_alerted[i],
+                now,
+            ) {
+                leftovers.push((maker.unhedged[i], value));
+            }
+        }
         let mut stuck = None;
         for i in 0..2 {
             let hedgeable = mid.is_some_and(|mid| maker.unhedged[i] * mid >= min_notional.max(1.0));
@@ -528,6 +548,22 @@ impl Engine {
                 _ => {}
             }
         }
+        for (qty, value) in leftovers {
+            self.tell(format!(
+                "maker: {qty:.4} {} (~{value:.2} {}) bez zabezpieczenia od ponad {} min — reszta poniżej minimum giełdy czeka na następne wypełnienie po tej stronie{}",
+                self.market.base,
+                self.market.quote,
+                LEFTOVER_ALERT_AFTER.as_secs() / 60,
+                if self.hedge_topup {
+                    ""
+                } else {
+                    "; opcja --hedge-topup zabezpiecza takie reszty od razu"
+                }
+            ));
+        }
+        let Some(live) = self.maker.as_mut().and_then(|m| m.live.as_mut()) else {
+            return Ok(());
+        };
         let alert = stuck.is_some() && halted && !live.unhedged_alerted;
         live.unhedged_alerted = stuck.is_some() && (live.unhedged_alerted || halted);
         if let Some(qty) = stuck {
@@ -600,6 +636,26 @@ impl Engine {
             }
         }
     }
+}
+
+fn leftover_alert(
+    value: f64,
+    min_notional: f64,
+    since: &mut Option<Instant>,
+    alerted: &mut bool,
+    now: Instant,
+) -> bool {
+    if value < LEFTOVER_ALERT_VALUE || value >= min_notional.max(1.0) {
+        *since = None;
+        *alerted = false;
+        return false;
+    }
+    let start = *since.get_or_insert(now);
+    if *alerted || now.saturating_duration_since(start) < LEFTOVER_ALERT_AFTER {
+        return false;
+    }
+    *alerted = true;
+    true
 }
 
 fn stale_orders(orders: &HashMap<String, Own>, current: &[String], now: Instant) -> Vec<String> {
@@ -678,6 +734,30 @@ fn leftovers(rows: &[Value], orders: &[(OrderUpdate, f64)], maker_fee: f64) -> [
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_leftover_below_the_minimum_is_reported_once_after_five_minutes() {
+        let t0 = Instant::now();
+        let (mut since, mut alerted) = (None, false);
+        let mut check = |value: f64, secs: u64| {
+            leftover_alert(
+                value,
+                5.0,
+                &mut since,
+                &mut alerted,
+                t0 + Duration::from_secs(secs),
+            )
+        };
+        assert!(!check(4.61, 0));
+        assert!(!check(4.61, 299));
+        assert!(check(4.61, 301));
+        assert!(!check(4.61, 600));
+        assert!(!check(0.0, 601));
+        assert!(!check(4.61, 602));
+        assert!(check(4.61, 903));
+        assert!(!check(0.5, 2000));
+        assert!(!check(20.0, 2000));
+    }
+
     use super::*;
 
     fn own(age: Duration) -> Own {

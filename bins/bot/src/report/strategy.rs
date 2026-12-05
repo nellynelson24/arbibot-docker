@@ -211,7 +211,7 @@ pub(super) fn maker_section(
     }
     let _ = writeln!(
         full,
-        "## Maker na OKX\n\n| Wariant | wypełnienia | zabezpieczenia | suma USDC | śr. bp | mediana bp | na plus | kupno USDC | sprzedaż USDC | niepełne zabezp. |\n|---|---|---|---|---|---|---|---|---|---|"
+        "## Maker na OKX\n\n| Wariant | wypełnienia | zabezpieczenia | suma USDC | śr. bp | mediana bp | na plus | kupno USDC | sprzedaż USDC | niepełne zabezp. | zabezp. po > 60 s |\n|---|---|---|---|---|---|---|---|---|---|---|"
     );
     for run in &makers {
         let hedges = run.of("maker_hedge");
@@ -227,9 +227,10 @@ pub(super) fn maker_section(
         };
         let positive = hedges.iter().filter(|h| num(h, "pnl") > 0.0).count();
         let mean_bps = mean(bps.iter().copied());
+        let late = late_hedges(&hedges, usdc);
         let _ = writeln!(
             full,
-            "| {} | {} | {} | {:+.4} | {mean_bps:+.1} | {:+.1} | {positive}/{} | {:+.4} | {:+.4} | {} |",
+            "| {} | {} | {} | {:+.4} | {mean_bps:+.1} | {:+.1} | {positive}/{} | {:+.4} | {:+.4} | {} | {late} |",
             run.label,
             run.of("maker_fill").len(),
             hedges.len(),
@@ -261,6 +262,28 @@ pub(super) fn maker_section(
     }
     let _ = writeln!(full);
     breakdown_section(&makers, sim, full, advice);
+}
+
+const LATE_HEDGE_MS: f64 = 60_000.0;
+
+fn late_hedges(hedges: &[&Value], usdc: f64) -> String {
+    let late: Vec<&&Value> = hedges
+        .iter()
+        .filter(|h| num(h, "since_fill_ms") > LATE_HEDGE_MS)
+        .collect();
+    if late.is_empty() {
+        return "0".to_owned();
+    }
+    let longest = late
+        .iter()
+        .map(|h| num(h, "since_fill_ms"))
+        .fold(0.0, f64::max);
+    format!(
+        "{} (do {:.0} min, {:+.4})",
+        late.len(),
+        longest / 60_000.0,
+        late.iter().map(|h| num(h, "pnl")).sum::<f64>() * usdc
+    )
 }
 
 struct Signal {
@@ -393,5 +416,23 @@ mod tests {
                 .contains("najwięcej zabiera ruch ceny między wypełnieniem a zabezpieczeniem")
         );
         assert!(Breakdown::of(&run(vec![json!({"type": "maker_fill"})]), None).is_none());
+    }
+
+    #[test]
+    fn hedges_long_after_the_fill_are_counted_with_their_result() {
+        let rows = vec![
+            json!({"type": "maker_fill", "side": "buy", "qty": 197.2}),
+            json!({"type": "maker_hedge", "side": "buy", "pnl": -0.625, "pnl_bps": -253.9, "since_fill_ms": 1_300_616.0}),
+            json!({"type": "maker_hedge", "side": "sell", "pnl": 0.03, "pnl_bps": 15.3, "since_fill_ms": 1.3}),
+            json!({"type": "maker_hedge", "net": true, "side": "sell", "pnl": 0.01, "pnl_bps": 5.0}),
+        ];
+        let run = run(rows);
+        let hedges = run.of("maker_hedge");
+        assert_eq!(late_hedges(&hedges, 1.0), "1 (do 22 min, -0.6250)");
+        assert_eq!(late_hedges(&hedges[1..], 1.0), "0");
+        let (mut full, mut advice) = (String::new(), Vec::new());
+        maker_section(&[run], &BTreeMap::new(), &mut full, &mut advice);
+        assert!(full.contains("| zabezp. po > 60 s |"), "{full}");
+        assert!(full.contains("| 1 (do 22 min, -0.6250) |"), "{full}");
     }
 }

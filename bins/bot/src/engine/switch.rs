@@ -20,16 +20,10 @@ impl Engine {
         }
         let current = format!("{}/{}", self.market.base, self.market.quote);
         println!("[{}] ocena par:", clock());
-        let selection = self.selection;
+        let selection = self.selection.clone();
         let quote = selection.maker.map(|_| self.market.quote.clone());
-        let (ranked, best) = picks(
-            &self.data_dir,
-            &selection,
-            quote.as_deref(),
-            &self.http,
-            &self.accounts,
-        )
-        .await?;
+        let (ranked, best) =
+            picks(&selection, quote.as_deref(), &self.http, &self.accounts).await?;
         let now_profit = ranked
             .iter()
             .find(|c| c.pair == current)

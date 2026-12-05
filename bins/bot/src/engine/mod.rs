@@ -114,6 +114,7 @@ struct Engine {
     skew_bps: f64,
     lazy_rebalance: bool,
     hedge_while_paused: bool,
+    hedge_topup: bool,
     hedge_leftovers: bool,
     fee_scale: f64,
     last_paused_hedge: Option<Instant>,
@@ -241,6 +242,7 @@ async fn run(args: Args, live: Option<LiveStart>) -> Result<()> {
         skew_bps: args.skew_bps,
         lazy_rebalance: args.lazy_rebalance,
         hedge_while_paused: args.hedge_while_paused,
+        hedge_topup: args.hedge_topup,
         hedge_leftovers,
         fee_scale: args.fee_scale,
         last_paused_hedge: None,
@@ -390,6 +392,7 @@ impl Engine {
             "switch_any_route": args.switch_any_route,
             "maker_latency": args.maker_latency,
             "maker_net_secs": args.maker_net_secs,
+            "hedge_topup": args.hedge_topup,
         }))?;
         self.totals = totals::Totals::from_ledger(self.ledger.history());
         let started = self.start_text(args, label, mid);
@@ -501,6 +504,12 @@ impl Engine {
                 self.market.fees[OKX].maker * 100.0,
                 self.market.fees[BYBIT].taker * 100.0
             ));
+        }
+        if args.maker && args.hedge_topup {
+            lines.push(
+                "• reszty makera poniżej minimum giełdy zabezpieczane od razu ilością podniesioną do minimum"
+                    .to_owned(),
+            );
         }
         if args.hedge_while_paused {
             lines.push("• zabezpieczenia makera także w pauzie i po zatrzymaniu".to_owned());

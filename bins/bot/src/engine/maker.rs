@@ -17,6 +17,7 @@ const HEDGE_SLIPPAGE: f64 = 0.005;
 const MAX_FAILED_HEDGES: u32 = 3;
 const REST_SLACK_BPS: f64 = 1e-6;
 const NET_LIMIT_SLACK: f64 = 0.01;
+const TOPUP_MARGIN: f64 = 0.01;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Spent {
@@ -177,6 +178,18 @@ impl Maker {
         self.unhedged[i] += qty;
         self.unhedged_cash[i] += cash;
         self.filled_at[i].get_or_insert(now);
+    }
+
+    pub(super) fn settle(&mut self, i: usize, hedged: f64) -> f64 {
+        let share = if self.unhedged[i] > 0.0 {
+            hedged / self.unhedged[i]
+        } else {
+            1.0
+        };
+        let cash = self.unhedged_cash[i] * share;
+        self.unhedged[i] -= hedged;
+        self.unhedged_cash[i] -= cash;
+        cash
     }
 
     pub(super) fn net(&mut self) -> Option<(f64, [f64; 2])> {
@@ -544,7 +557,7 @@ impl Engine {
             return Ok(());
         }
         let m = &self.market;
-        let qty = floor_to(maker.unhedged[i], m.step);
+        let unhedged = maker.unhedged[i];
         let since_fill_ms = maker.filled_at[i].map(|t| t.elapsed().as_secs_f64() * 1e3);
         let hedge_side = opposite(side);
         let (top, book_age_ms) = {
@@ -558,14 +571,24 @@ impl Engine {
         let Some(top) = top else {
             return Ok(());
         };
-        if qty < m.min_qty || qty * top < m.min_notional {
+        let Some(qty) = hedge_qty(
+            unhedged,
+            top,
+            m.step,
+            (m.min_qty, m.min_notional),
+            self.hedge_topup,
+        ) else {
             return Ok(());
-        }
+        };
         let limit = match hedge_side {
             Side::Buy => top * (1.0 + HEDGE_SLIPPAGE),
             Side::Sell => top * (1.0 - HEDGE_SLIPPAGE),
         };
-        let probe = json!({"top": top, "book_age_ms": book_age_ms, "since_fill_ms": since_fill_ms});
+        let mut probe =
+            json!({"top": top, "book_age_ms": book_age_ms, "since_fill_ms": since_fill_ms});
+        if qty > unhedged {
+            probe["topup_from"] = json!(unhedged);
+        }
         let fill = match self.ioc(BYBIT, hedge_side, qty, limit).await {
             Ok(fill) => fill,
             Err(e) if self.live.is_some() && may_flatten(&e, self.day_failed_hedges) => {
@@ -647,10 +670,7 @@ impl Engine {
             self.market.min_notional,
         );
         let maker = self.maker.as_mut().expect("checked above");
-        let share = (fill.qty / maker.unhedged[i]).min(1.0);
-        let maker_cash = maker.unhedged_cash[i] * share;
-        maker.unhedged[i] -= fill.qty;
-        maker.unhedged_cash[i] -= maker_cash;
+        let maker_cash = maker.settle(i, fill.qty);
         if below_minimum(
             maker.unhedged[i],
             fill.avg_price,
@@ -709,6 +729,26 @@ impl Engine {
         self.last_tick_ms = now_ms();
         self.check_loss_limit()
     }
+}
+
+pub(super) fn hedge_qty(
+    unhedged: f64,
+    price: f64,
+    step: f64,
+    (min_qty, min_notional): (f64, f64),
+    topup: bool,
+) -> Option<f64> {
+    let qty = floor_to(unhedged, step);
+    if qty >= min_qty && qty * price >= min_notional {
+        return Some(qty);
+    }
+    if !topup || unhedged <= 0.0 {
+        return None;
+    }
+    let worst = price * (1.0 - HEDGE_SLIPPAGE);
+    let need =
+        ceil_to(min_notional * (1.0 + TOPUP_MARGIN) / worst, step).max(ceil_to(min_qty, step));
+    (unhedged >= need / 2.0).then_some(need)
 }
 
 fn idle_reason(
@@ -833,6 +873,39 @@ mod tests {
         assert!(below_minimum(5.0, 0.18, 0.1, (1.0, 1.0)));
         assert!(!below_minimum(20.0, 0.18, 0.1, (1.0, 1.0)));
         assert!(below_minimum(0.06, 0.18, 0.1, (0.1, 1.0)));
+    }
+
+    #[test]
+    fn a_leftover_below_the_exchange_minimum_is_topped_up_only_with_the_option() {
+        let rules = (0.1, 5.0);
+        let near = |q: Option<f64>, x: f64| q.is_some_and(|q| (q - x).abs() < 1e-9);
+        assert!(near(hedge_qty(197.24, 0.1015, 0.1, rules, false), 197.2));
+        assert_eq!(hedge_qty(39.924, 0.11549, 0.1, rules, false), None);
+        let topped = hedge_qty(39.924, 0.11549, 0.1, rules, true).expect("dobicie");
+        assert!(topped > 39.924);
+        assert!(topped * 0.11549 * (1.0 - HEDGE_SLIPPAGE) >= 5.0);
+        assert!(topped * 0.11549 < 5.2);
+        assert_eq!(hedge_qty(10.0, 0.11549, 0.1, rules, true), None);
+        assert_eq!(hedge_qty(-3.4, 0.11549, 0.1, rules, true), None);
+        assert!(near(hedge_qty(197.24, 0.1015, 0.1, rules, true), 197.2));
+    }
+
+    #[test]
+    fn a_topped_up_hedge_carries_the_surplus_into_the_next_fill_at_the_maker_price() {
+        let t0 = Instant::now();
+        let mut maker = Maker::new(20.0, 20.0, 1_000, false);
+        let price = 0.11549 * 1.0008;
+        maker.record_fill(0, 39.924, -39.924 * price, t0);
+        let first = maker.settle(0, 43.6);
+        assert!((first + 43.6 * price).abs() < 1e-9);
+        assert!((maker.unhedged[0] + 3.676).abs() < 1e-9);
+        assert!((maker.unhedged_cash[0] - 3.676 * price).abs() < 1e-9);
+        assert!(below_minimum(maker.unhedged[0], 0.115, 0.1, (0.1, 5.0)));
+
+        maker.record_fill(0, 197.2, -197.2 * price, t0);
+        let second = maker.settle(0, floor_to(maker.unhedged[0], 0.1));
+        assert!((first + second + (39.924 + 197.2) * price).abs() < 0.1 * price);
+        assert!(maker.unhedged[0].abs() < 0.1);
     }
 
     #[test]
