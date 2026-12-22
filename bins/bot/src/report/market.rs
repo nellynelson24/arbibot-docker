@@ -112,7 +112,8 @@ pub(super) fn market_section(
         ranked
             .iter()
             .filter_map(|(p, _)| {
-                liquidity_issue_on(p, [&b[0], &b[1]], ["OKX", "Bybit"]).map(|r| ((*p).clone(), r))
+                liquidity_issue_on(p, [&b[0], &b[1]], ["OKX", "Bybit"], MIN_VOLUME_USD)
+                    .map(|r| ((*p).clone(), r))
             })
             .collect()
     });

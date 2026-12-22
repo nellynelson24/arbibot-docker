@@ -98,6 +98,8 @@ mod tests {
             "ab-arb-rest-lat",
             "ab-arb-net60",
             "ab-arb-topup",
+            "ab-wld",
+            "ab-wld-lat",
         ] {
             assert!(dry.iter().any(|(s, _)| s == name), "brak {name}");
         }

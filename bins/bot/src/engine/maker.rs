@@ -586,7 +586,7 @@ impl Engine {
         };
         let mut probe =
             json!({"top": top, "book_age_ms": book_age_ms, "since_fill_ms": since_fill_ms});
-        if qty > unhedged {
+        if topped_up(qty, unhedged, m.step) {
             probe["topup_from"] = json!(unhedged);
         }
         let fill = match self.ioc(BYBIT, hedge_side, qty, limit).await {
@@ -751,6 +751,10 @@ pub(super) fn hedge_qty(
     (unhedged >= need / 2.0).then_some(need)
 }
 
+fn topped_up(qty: f64, unhedged: f64, step: f64) -> bool {
+    qty > floor_to(unhedged, step)
+}
+
 fn idle_reason(
     funded: bool,
     sized: bool,
@@ -888,6 +892,20 @@ mod tests {
         assert_eq!(hedge_qty(10.0, 0.11549, 0.1, rules, true), None);
         assert_eq!(hedge_qty(-3.4, 0.11549, 0.1, rules, true), None);
         assert!(near(hedge_qty(197.24, 0.1015, 0.1, rules, true), 197.2));
+    }
+
+    #[test]
+    fn only_a_real_top_up_is_marked_in_the_hedge_row() {
+        let leftovers: Vec<f64> = (1..3000).map(|k| k as f64 * 0.1 - 1e-12).collect();
+        assert!(leftovers.iter().any(|&v| floor_to(v, 0.1) > v));
+        assert!(
+            leftovers
+                .iter()
+                .all(|&v| !topped_up(floor_to(v, 0.1), v, 0.1))
+        );
+        let rules = (0.1, 5.0);
+        let topped = hedge_qty(39.924, 0.11549, 0.1, rules, true).unwrap();
+        assert!(topped_up(topped, 39.924, 0.1));
     }
 
     #[test]

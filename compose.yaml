@@ -128,6 +128,22 @@ services:
       --rebalance-max-cost-bps 30 --skew-bps 15
       --data-dir data/ab-pepe
 
+  ab-wld:
+    <<: *dry
+    command: >-
+      bot dry-run --pair WLD/USDC --capital 200 --size 40 --min-bps 40
+      --maker --maker-size 20 --maker-min-bps 20 --sequential --trade-rebalance --lazy-rebalance
+      --rebalance-max-cost-bps 30 --skew-bps 15
+      --data-dir data/ab-wld
+
+  ab-wld-lat:
+    <<: *dry
+    command: >-
+      bot dry-run --pair WLD/USDC --capital 200 --size 40 --min-bps 40
+      --maker --maker-size 20 --maker-min-bps 20 --sequential --trade-rebalance --lazy-rebalance
+      --rebalance-max-cost-bps 30 --skew-bps 15 --maker-latency
+      --data-dir data/ab-wld-lat
+
   ab-usdc-pln:
     <<: *dry
     command: >-

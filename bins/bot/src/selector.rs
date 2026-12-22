@@ -10,6 +10,7 @@ const DAY_MS: f64 = 86_400_000.0;
 const HOUR_MS: f64 = 3_600_000.0;
 const MIN_DURATION_MS: f64 = 100.0;
 pub const MIN_VOLUME_USD: f64 = 250_000.0;
+pub const MAKER_MIN_VOLUME_USD: f64 = 100_000.0;
 pub const MAX_SPREAD_BPS: f64 = 30.0;
 pub const MAX_GAP_BPS: f64 = 100.0;
 const VENUE_NAMES: [&str; 2] = ["OKX", "Bybit"];
@@ -137,20 +138,26 @@ pub fn screened<'a>(
     books: &[Book; 2],
     quote: Option<&str>,
     limit: usize,
+    min_volume: f64,
 ) -> Vec<(&'a Candidate, Option<String>)> {
     ranked
         .iter()
         .filter(|c| quote.is_none_or(|q| c.pair.split_once('/').is_some_and(|(_, p)| p == q)))
         .take(limit)
-        .map(|c| (c, liquidity_issue(&c.pair, books)))
+        .map(|c| {
+            let issue =
+                liquidity_issue_on(&c.pair, [&books[0], &books[1]], VENUE_NAMES, min_volume);
+            (c, issue)
+        })
         .collect()
 }
 
-pub fn liquidity_issue(pair: &str, books: &[Book; 2]) -> Option<String> {
-    liquidity_issue_on(pair, [&books[0], &books[1]], VENUE_NAMES)
-}
-
-pub fn liquidity_issue_on(pair: &str, books: [&Book; 2], names: [&str; 2]) -> Option<String> {
+pub fn liquidity_issue_on(
+    pair: &str,
+    books: [&Book; 2],
+    names: [&str; 2],
+    min_volume: f64,
+) -> Option<String> {
     let pair = pair.to_uppercase();
     let Some((base, quote)) = pair.split_once('/') else {
         return Some("zły format pary".to_owned());
@@ -169,7 +176,7 @@ pub fn liquidity_issue_on(pair: &str, books: [&Book; 2], names: [&str; 2]) -> Op
         let Some(usd) = q.volume.zip(usd_rate(quote, &books)).map(|(v, r)| v * r) else {
             return Some(format!("brak obrotu {name}"));
         };
-        if usd < MIN_VOLUME_USD {
+        if usd < min_volume {
             return Some(format!("obrót {name} {usd:.0} USD"));
         }
         mids[v] = mid;
@@ -224,6 +231,10 @@ mod tests {
         books
     }
 
+    fn liquidity_issue(pair: &str, books: &[Book; 2]) -> Option<String> {
+        liquidity_issue_on(pair, [&books[0], &books[1]], VENUE_NAMES, MIN_VOLUME_USD)
+    }
+
     #[test]
     fn liquidity_filter_rejects_thin_wide_or_mispriced_pairs() {
         let b = books(&[
@@ -275,6 +286,33 @@ mod tests {
             liquidity_issue("XYZ/USDC", &b).as_deref(),
             Some("brak notowań na OKX")
         );
+    }
+
+    #[test]
+    fn maker_filter_accepts_a_thinner_market_but_not_a_disconnected_one() {
+        let b = books(&[
+            (
+                "WLD/USDC",
+                quote(0.2343, 0.2347, 3.25e5),
+                quote(0.2346, 0.2347, 1.83e5),
+            ),
+            (
+                "PNUT/USDC",
+                quote(0.00684, 0.00686, 3e5),
+                quote(0.00557, 0.00558, 3e5),
+            ),
+            ("DUST/USDC", quote(1.0, 1.001, 5e4), quote(1.0, 1.001, 5e6)),
+        ]);
+        let maker = |pair: &str| {
+            liquidity_issue_on(pair, [&b[0], &b[1]], VENUE_NAMES, MAKER_MIN_VOLUME_USD)
+        };
+        assert_eq!(
+            liquidity_issue("WLD/USDC", &b).as_deref(),
+            Some("obrót Bybit 183000 USD")
+        );
+        assert_eq!(maker("WLD/USDC"), None);
+        assert_eq!(maker("PNUT/USDC").as_deref(), Some("różnica cen 2287 bp"));
+        assert_eq!(maker("DUST/USDC").as_deref(), Some("obrót OKX 50000 USD"));
     }
 
     #[test]
@@ -368,7 +406,7 @@ mod tests {
             ("ASTER/USDC", quote(1.0, 1.001, 1e6), quote(1.0, 1.001, 1e6)),
             ("ARB/USDC", quote(0.2, 0.2001, 1e7), quote(0.2, 0.2001, 1e7)),
         ]);
-        let screen = screened(&ranked, &b, Some("USDC"), 10);
+        let screen = screened(&ranked, &b, Some("USDC"), 10, MIN_VOLUME_USD);
         let first = screen.iter().find(|(_, issue)| issue.is_none());
         assert_eq!(first.map(|(c, _)| c.pair.as_str()), Some("ASTER/USDC"));
         assert_eq!(screen[0].1.as_deref(), Some("obrót Bybit 1000 USD"));

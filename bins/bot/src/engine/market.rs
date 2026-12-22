@@ -46,6 +46,13 @@ impl Selection {
             any_route: args.switch_any_route,
         }
     }
+
+    fn min_volume(&self) -> f64 {
+        match self.maker {
+            Some(_) => selector::MAKER_MIN_VOLUME_USD,
+            None => selector::MIN_VOLUME_USD,
+        }
+    }
 }
 
 pub(super) fn per_review(profit: f64, hours: f64) -> f64 {
@@ -204,7 +211,7 @@ pub(super) async fn picks(
     }
     let mut quote_routes: HashMap<String, Routes> = HashMap::new();
     let mut chosen = None;
-    for (c, issue) in selector::screened(&ranked, &books, quote, CANDIDATES) {
+    for (c, issue) in selector::screened(&ranked, &books, quote, CANDIDATES, sel.min_volume()) {
         let (base, quote) = split_pair(&c.pair)?;
         let found = match sel.maker {
             Some(_) => format!(
@@ -347,6 +354,21 @@ mod tests {
         assert_eq!(variant.maker, Some((12.0, 10.0)));
         let custom = parse(&["--data-dir", "data/ab-switch", "--scanner-dir", "/srv/scan"]);
         assert_eq!(custom.scanner_dir, PathBuf::from("/srv/scan"));
+    }
+
+    #[test]
+    fn maker_selection_uses_the_lower_volume_floor() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let parse = |words: &[&str]| Selection::of(&Cli::try_parse_from(words).unwrap().args);
+        let maker = parse(&["bot", "--switch", "--switch-maker-hours", "12"]);
+        assert_eq!(maker.min_volume(), selector::MAKER_MIN_VOLUME_USD);
+        let taker = parse(&["bot", "--switch"]);
+        assert_eq!(taker.min_volume(), selector::MIN_VOLUME_USD);
     }
 
     #[test]

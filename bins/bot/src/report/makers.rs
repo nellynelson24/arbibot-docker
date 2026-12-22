@@ -8,12 +8,15 @@ use venues::Book;
 
 use super::stats::mean;
 use super::{MIN_CASES, Run, num, text, ts};
-use crate::selector::{liquidity_issue_on, utc_date};
+use crate::selector::{
+    MAKER_MIN_VOLUME_USD, MAX_GAP_BPS, MAX_SPREAD_BPS, liquidity_issue_on, utc_date,
+};
 
 const DAY_MS: f64 = 86_400_000.0;
 const HOUR_MS: f64 = 3_600_000.0;
 pub(super) const RANK_DAYS: f64 = 14.0;
 const SHOWN: usize = 8;
+const REJECTED_SHOWN: usize = 5;
 const SWITCH_COST: f64 = 0.4;
 const PAYBACK_DAYS: f64 = 7.0;
 const LIVE_HEDGE: &str = "bybit";
@@ -161,6 +164,34 @@ fn reason_kind(reason: &str) -> String {
         .join(" ")
 }
 
+fn rejected_table(
+    full: &mut String,
+    rejected: &mut Vec<(&String, &PairFills, String)>,
+    size: f64,
+    days: f64,
+) {
+    rejected.retain(|(_, f, _)| f.per_day(size, days) > 0.0);
+    if rejected.is_empty() {
+        return;
+    }
+    rejected.sort_by(|a, b| b.1.per_day(size, days).total_cmp(&a.1.per_day(size, days)));
+    let _ = writeln!(
+        full,
+        "Najlepsze pary odrzucone przez filtry ({RANK_DAYS:.0} dni symulacji): duża różnica cen to zwykle rynki bez przepływu monet, gdzie zysku nie da się powtarzać.\n\n| Para | wypełnienia | śr. bp | na plus | zysk/dzień | powód |\n|---|---|---|---|---|---|"
+    );
+    for (p, f, reason) in rejected.iter().take(REJECTED_SHOWN) {
+        let _ = writeln!(
+            full,
+            "| {p} | {} | {:+.1} | {:.0}% | {:+.3} | {reason} |",
+            f.fills,
+            mean(f.bps.iter().copied()),
+            f.positive as f64 / f.bps.len().max(1) as f64 * 100.0,
+            f.per_day(size, days)
+        );
+    }
+    let _ = writeln!(full);
+}
+
 pub(super) fn scanner_maker_section(
     (scan, books): (&Scan, Option<&[Book; 3]>),
     run: Option<&Run>,
@@ -198,11 +229,16 @@ pub(super) fn scanner_maker_section(
         };
         let mut dropped: BTreeMap<String, usize> = BTreeMap::new();
         let mut ranked: Vec<(&String, &PairFills)> = Vec::new();
+        let mut rejected: Vec<(&String, &PairFills, String)> = Vec::new();
         for (p, f) in &long_fills {
-            let issue =
-                books.and_then(|b| liquidity_issue_on(p, [&b[0], &b[index]], ["OKX", name]));
+            let issue = books.and_then(|b| {
+                liquidity_issue_on(p, [&b[0], &b[index]], ["OKX", name], MAKER_MIN_VOLUME_USD)
+            });
             match issue {
-                Some(reason) if !ours(p) => *dropped.entry(reason_kind(&reason)).or_default() += 1,
+                Some(reason) if !ours(p) => {
+                    *dropped.entry(reason_kind(&reason)).or_default() += 1;
+                    rejected.push((p, f, reason));
+                }
                 _ => ranked.push((p, f)),
             }
         }
@@ -215,9 +251,12 @@ pub(super) fn scanner_maker_section(
             full,
             "## Maker według skanera (zlecenie na OKX, zabezpieczenie na {name}, symulacja)\n\nSzacunek przy zleceniu {size} w walucie kwotowania. Ranking z {RANK_DAYS:.0} dni ({long_hours} h danych skanera), obok okno raportu ({window_hours} z {span_hours} h danych skanera){}.\n",
             if books.is_some() {
-                ", tylko pary po filtrach płynności"
+                format!(
+                    ", tylko pary po filtrach płynności makera (obrót 24 h ≥ {:.0} tys. USD i spread ≤ {MAX_SPREAD_BPS} bp na obu giełdach, różnica cen ≤ {MAX_GAP_BPS} bp)",
+                    MAKER_MIN_VOLUME_USD / 1e3
+                )
             } else {
-                ", bez filtrów płynności (brak notowań)"
+                ", bez filtrów płynności (brak notowań)".to_owned()
             }
         );
         if !short_days.is_empty() {
@@ -256,6 +295,7 @@ pub(super) fn scanner_maker_section(
             );
         }
         if ranked.is_empty() {
+            rejected_table(full, &mut rejected, size, long_days);
             continue;
         }
         let _ = writeln!(
@@ -282,6 +322,7 @@ pub(super) fn scanner_maker_section(
             );
         }
         let _ = writeln!(full);
+        rejected_table(full, &mut rejected, size, long_days);
 
         if let (Some(run), Some(sim)) = (run, window_fills.get(&pair).filter(|_| id == LIVE_HEDGE))
         {
@@ -468,6 +509,7 @@ mod tests {
             f.fills("ARB/USDC", "bybit", week, 10, Some(20.0));
             f.fills("WLD/USDC", "bybit", week, 100, Some(60.0));
             f.fills("ANIME/USDC", "bybit", week, 10, Some(200.0));
+            f.fills("ASTER/USDC", "bybit", week, 10, Some(10.0));
             f.fills("BTC/USDC", "bitvavo", week, 100, Some(60.0));
         }
         f.fills("WLD/USDC", "bybit", LONG, 1, None);
@@ -480,6 +522,7 @@ mod tests {
                 ("ARB", "USDC", 1e6),
                 ("WLD", "USDC", 1e6),
                 ("ANIME", "USDC", 500.0),
+                ("ASTER", "USDC", 1.5e5),
                 ("BTC", "USDC", 1e6),
             ],
             true,
@@ -489,7 +532,19 @@ mod tests {
         let wld = full.find("| WLD/USDC |").unwrap();
         let arb = full.find("| ARB/USDC (obecna) |").unwrap();
         assert!(wld < arb);
-        assert!(!full.contains("| ANIME"));
+        let rejected = full
+            .find("Najlepsze pary odrzucone przez filtry (14 dni symulacji)")
+            .unwrap();
+        assert!(
+            full.find("| ASTER/USDC | 20 | +10.0 |").unwrap() < rejected,
+            "{full}"
+        );
+        assert!(rejected < full.find("| ANIME/USDC |").unwrap());
+        assert!(
+            full.contains("| ANIME/USDC | 20 | +200.0 | 100% | +0.286 | obrót OKX 500 USD |"),
+            "{full}"
+        );
+        assert_eq!(full.matches("| ANIME/USDC |").count(), 1);
         assert!(full.contains("Ranking z 14 dni (336 h danych skanera), obok okno raportu (24 z 24 h danych skanera)"), "{full}");
         assert!(
             full.contains("| WLD/USDC | 201 | +60.0 | +0.857 |"),
@@ -499,7 +554,7 @@ mod tests {
             full.contains("| ARB/USDC (obecna) | 20 | +20.0 | +0.029 |"),
             "{full}"
         );
-        assert!(full.contains("Pary z wypełnieniami w symulacji (14 dni): 3, po filtrach płynności: 2; odpadły: obrót OKX 1."), "{full}");
+        assert!(full.contains("Pary z wypełnieniami w symulacji (14 dni): 4, po filtrach płynności: 3; odpadły: obrót OKX 1."), "{full}");
         assert!(
             full.contains("| BTC/USDC | 200 | +60.0 | +0.857 |"),
             "{full}"
