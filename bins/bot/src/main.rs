@@ -100,6 +100,7 @@ mod tests {
             "ab-arb-topup",
             "ab-wld",
             "ab-wld-lat",
+            "ab-switch-7d",
         ] {
             assert!(dry.iter().any(|(s, _)| s == name), "brak {name}");
         }

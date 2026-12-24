@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use account::{Bybit, Credentials, Fees, Okx, Scope};
 use anyhow::{Context, Result, bail};
 use chrono::DateTime;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, interval_at, sleep};
 use venues::Venue;
@@ -42,6 +42,7 @@ const OKX: usize = 0;
 const BYBIT: usize = 1;
 const STATUS_EVERY: Duration = Duration::from_secs(60);
 const STOP_FILE: &str = "STOP";
+const DRY_JOURNAL: &str = "bot";
 const MAX_ROUTE_COST: f64 = 0.01;
 const REMAINDER_SLIPPAGE: f64 = 0.01;
 const INVENTORY_SLIPPAGE: f64 = 0.003;
@@ -221,7 +222,7 @@ async fn run(args: Args, live: Option<LiveStart>) -> Result<()> {
     let inventory = Inventory::new(args.capital, mid);
     let (label, journal) = match live {
         Some(_) => ("NA ŻYWO", "live"),
-        None => ("na sucho", "bot"),
+        None => ("na sucho", DRY_JOURNAL),
     };
     let telegram = match args.telegram {
         true => Some(Telegram::load()?.start(label, args.data_dir.join(STOP_FILE))),
@@ -308,6 +309,38 @@ async fn run(args: Args, live: Option<LiveStart>) -> Result<()> {
     result.and(summary)
 }
 
+fn start_options(args: &Args, hedge_leftovers: bool) -> Value {
+    json!({
+        "capital": args.capital,
+        "size": args.size,
+        "min_bps": args.min_bps,
+        "slack_bps": args.slack_bps,
+        "sequential": args.sequential,
+        "trade_rebalance": args.trade_rebalance,
+        "restore_min_bps": args.restore_min_bps,
+        "skew_bps": args.skew_bps,
+        "lazy_rebalance": args.lazy_rebalance,
+        "rebalance_max_cost_bps": args.rebalance_max_cost_bps,
+        "rebalance_strict": args.rebalance_strict,
+        "maker": args.maker,
+        "maker_min_bps": args.maker_min_bps,
+        "maker_size": args.maker_size.unwrap_or(args.size),
+        "maker_rest": args.maker_rest,
+        "latency_ms": [args.okx_latency_ms, args.bybit_latency_ms],
+        "fee_scale": args.fee_scale,
+        "switch": args.switch,
+        "review_hours": args.review_hours,
+        "switch_maker_hours": args.switch_maker_hours,
+        "switch_confirm_days": args.switch_confirm_days,
+        "switch_any_route": args.switch_any_route,
+        "maker_latency": args.maker_latency,
+        "maker_net_secs": args.maker_net_secs,
+        "hedge_topup": args.hedge_topup,
+        "hedge_while_paused": args.hedge_while_paused,
+        "hedge_leftovers": hedge_leftovers,
+    })
+}
+
 async fn shutdown_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     match signal(SignalKind::terminate()) {
@@ -360,40 +393,17 @@ impl Engine {
             Some(_) => ("live", "NA ŻYWO"),
             None => ("dry-run", "na sucho"),
         };
-        self.ledger.write(json!({
-            "type": "start",
-            "mode": mode,
-            "equity": self.start_equity,
-            "mid": mid,
-            "wallets": self.inventory.wallets.map(|w| [w.base, w.quote]),
-            "pair": format!("{}/{}", self.market.base, self.market.quote),
-            "capital": args.capital,
-            "size": args.size,
-            "min_bps": args.min_bps,
-            "slack_bps": args.slack_bps,
-            "sequential": args.sequential,
-            "trade_rebalance": args.trade_rebalance,
-            "restore_min_bps": args.restore_min_bps,
-            "skew_bps": args.skew_bps,
-            "lazy_rebalance": args.lazy_rebalance,
-            "rebalance_max_cost_bps": args.rebalance_max_cost_bps,
-            "auto_transfer": self.auto.is_some(),
-            "maker": args.maker,
-            "maker_min_bps": args.maker_min_bps,
-            "maker_size": args.maker_size.unwrap_or(args.size),
-            "maker_rest": args.maker_rest,
-            "latency_ms": [args.okx_latency_ms, args.bybit_latency_ms],
-            "fees_taker": [self.market.fees[0].taker, self.market.fees[1].taker],
-            "fees_maker": [self.market.fees[0].maker, self.market.fees[1].maker],
-            "fee_scale": args.fee_scale,
-            "switch": args.switch,
-            "review_hours": args.review_hours,
-            "switch_maker_hours": args.switch_maker_hours,
-            "switch_any_route": args.switch_any_route,
-            "maker_latency": args.maker_latency,
-            "maker_net_secs": args.maker_net_secs,
-            "hedge_topup": args.hedge_topup,
-        }))?;
+        let mut row = start_options(args, self.hedge_leftovers);
+        row["type"] = json!("start");
+        row["mode"] = json!(mode);
+        row["equity"] = json!(self.start_equity);
+        row["mid"] = json!(mid);
+        row["wallets"] = json!(self.inventory.wallets.map(|w| [w.base, w.quote]));
+        row["pair"] = json!(format!("{}/{}", self.market.base, self.market.quote));
+        row["auto_transfer"] = json!(self.auto.is_some());
+        row["fees_taker"] = json!(self.market.fees.map(|f| f.taker));
+        row["fees_maker"] = json!(self.market.fees.map(|f| f.maker));
+        self.ledger.write(row)?;
         self.totals = totals::Totals::from_ledger(self.ledger.history());
         let started = self.start_text(args, label, mid);
         println!(
@@ -628,6 +638,39 @@ fn clock() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_start_row_records_the_safety_and_switch_options() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let options = |words: &[&str], leftovers: bool| {
+            start_options(&Cli::try_parse_from(words).unwrap().args, leftovers)
+        };
+        let off = options(&["bot"], false);
+        for key in ["hedge_while_paused", "hedge_leftovers", "rebalance_strict"] {
+            assert_eq!(off[key], json!(false), "{key}");
+        }
+        assert_eq!(off["switch_confirm_days"], Value::Null);
+        let words = [
+            "bot",
+            "--hedge-while-paused",
+            "--rebalance-strict",
+            "--switch-maker-hours",
+            "12",
+            "--switch-confirm-days",
+            "7",
+        ];
+        let on = options(&words, true);
+        for key in ["hedge_while_paused", "hedge_leftovers", "rebalance_strict"] {
+            assert_eq!(on[key], json!(true), "{key}");
+        }
+        assert_eq!(on["switch_confirm_days"], json!(7.0));
+        assert!(Cli::try_parse_from(["bot", "--switch-confirm-days", "7"]).is_err());
+    }
 
     #[test]
     fn paused_hedges_are_opt_in_and_spaced_out() {

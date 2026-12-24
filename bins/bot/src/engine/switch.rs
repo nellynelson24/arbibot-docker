@@ -39,6 +39,12 @@ impl Engine {
                 self.pending_switch.as_ref(),
             )
         });
+        let gain = best
+            .as_ref()
+            .filter(|_| streak > 0)
+            .and_then(|b| selection.confirm_gain(now_ms(), &current, &b.pair));
+        let unconfirmed = gain.filter(|gain| !pays_back(*gain, cost));
+        let streak = if unconfirmed.is_some() { 0 } else { streak };
         let q = &self.market.quote;
         let measure = match selection.maker {
             Some((hours, _)) => format!("maker z {hours} h, na {REVIEW_DAYS} dni"),
@@ -47,7 +53,12 @@ impl Engine {
         let verdict = match &best {
             _ if streak >= SWITCH_STREAK => "zmieniam".to_owned(),
             Some(b) if streak > 0 => format!("{} lepsza ({streak}/{SWITCH_STREAK})", b.pair),
-            _ => "zostaję".to_owned(),
+            _ => match (unconfirmed, selection.confirm_days) {
+                (Some(gain), Some(days)) => {
+                    format!("zostaję: przewaga z {days} dni {gain:.3} {q} nie zwraca kosztu")
+                }
+                _ => "zostaję".to_owned(),
+            },
         };
         let line = format!(
             "obecna {current}: {now_profit:.3} {q}, najlepsza {}: {:.3} {q} ({measure}), \
@@ -67,6 +78,8 @@ impl Engine {
             "best_profit": best.as_ref().map(|b| b.profit),
             "switch_cost": cost,
             "streak": streak,
+            "confirm_days": selection.confirm_days,
+            "confirm_gain": gain,
             "measure": if selection.maker.is_some() { "maker" } else { "taker" },
         }))?;
         self.pending_switch = best
@@ -213,6 +226,10 @@ impl Engine {
     }
 }
 
+fn pays_back(gain: f64, cost: f64) -> bool {
+    gain > cost
+}
+
 fn switch_streak(
     current: &str,
     current_profit: f64,
@@ -245,6 +262,14 @@ mod tests {
         assert_eq!(streak("CHIP/USDC", "STRK/USDC", 1.5, None), 1);
         assert_eq!(streak("CHIP/USDC", "STRK/USDC", 1.5, Some(&pending)), 2);
         assert_eq!(streak("CHIP/USDC", "KAIA/USDC", 1.5, Some(&pending)), 1);
+    }
+
+    #[test]
+    fn a_confirmed_switch_needs_a_long_window_gain_above_its_cost() {
+        assert!(pays_back(0.45, 0.42));
+        assert!(!pays_back(0.42, 0.42));
+        assert!(!pays_back(-0.1, 0.42));
+        assert!(!pays_back(5.0, f64::INFINITY));
     }
 
     #[test]

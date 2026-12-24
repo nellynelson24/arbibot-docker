@@ -80,6 +80,11 @@ pub struct Args {
         help = "Wybór pary (na starcie i z --switch) według symulacji makera ze skanera (maker OKX, zabezpieczenie Bybit) z ostatnich H godzin, przeliczonej na --maker-size; z --pair ta para jest zapasowa. Bez opcji według okazji takera z 3 dni"
     )]
     pub(super) switch_maker_hours: Option<f64>,
+    #[arg(long, requires = "switch_maker_hours")]
+    #[arg(
+        help = "Zmiana pary tylko wtedy, gdy przewaga nowej pary w symulacji makera z ostatnich D dni zwraca koszt zmiany (oprócz oceny z --switch-maker-hours)"
+    )]
+    pub(super) switch_confirm_days: Option<f64>,
     #[arg(long)]
     #[arg(help = "Wybór pary bez wymogu taniej trasy przelewu (salda wyrównuje handel)")]
     pub(super) switch_any_route: bool,

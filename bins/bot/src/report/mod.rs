@@ -255,11 +255,22 @@ impl Run {
             if s["hedge_topup"] == true {
                 parts.push("reszty do minimum".to_owned());
             }
+            if s["hedge_while_paused"] == true {
+                parts.push("zabezpieczenia w pauzie".to_owned());
+            }
+            if s["hedge_leftovers"] == true {
+                parts.push("zabezpieczanie reszt po starcie".to_owned());
+            }
         }
         if s["switch"] == true {
             let every = s["review_hours"].as_f64().unwrap_or(24.0);
             parts.push(match s["switch_maker_hours"].as_f64() {
-                Some(window) => format!("zmiana pary co {every} h (maker z {window} h)"),
+                Some(window) => match s["switch_confirm_days"].as_f64() {
+                    Some(days) => format!(
+                        "zmiana pary co {every} h (maker z {window} h, potwierdzenie z {days} dni)"
+                    ),
+                    None => format!("zmiana pary co {every} h (maker z {window} h)"),
+                },
                 None => format!("zmiana pary co {every} h"),
             });
         }
@@ -270,6 +281,9 @@ impl Run {
                 (true, c) => format!("leniwy rebalans ≤ {c} bp"),
                 (false, c) => format!("rebalans ≤ {c} bp"),
             });
+            if s["rebalance_strict"] == true {
+                parts.push("ścisły rebalans".to_owned());
+            }
         }
         if num(s, "skew_bps") > 0.0 {
             parts.push(format!("przechył {}", num(s, "skew_bps")));
@@ -481,6 +495,39 @@ fn load(label: String, dir: &Path, live: bool, since: f64, until: f64) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_show_the_safety_options_and_the_switch_confirmation() {
+        let settings = |extra: Value| {
+            let mut start = serde_json::json!({"type": "start", "pair": "ARB/USDC", "size": 40.0,
+                "min_bps": 40.0, "maker": true, "maker_min_bps": 20.0, "trade_rebalance": true,
+                "switch": true, "review_hours": 1.0, "switch_maker_hours": 12.0});
+            for (key, value) in extra.as_object().unwrap() {
+                start[key] = value.clone();
+            }
+            Run {
+                label: "ab".to_owned(),
+                live: true,
+                start: Some(start),
+                prior_start: None,
+                rows: Vec::new(),
+            }
+            .settings()
+        };
+        let all = settings(
+            serde_json::json!({"hedge_while_paused": true, "hedge_leftovers": true,
+            "rebalance_strict": true, "switch_confirm_days": 7.0}),
+        );
+        assert_eq!(
+            all,
+            "ARB/USDC, próg 40, 40 USDC, maker 20, zabezpieczenia w pauzie, zabezpieczanie reszt po starcie, zmiana pary co 1 h (maker z 12 h, potwierdzenie z 7 dni), rebalans ≤ 45 bp, ścisły rebalans"
+        );
+        let old = settings(serde_json::json!({}));
+        assert_eq!(
+            old,
+            "ARB/USDC, próg 40, 40 USDC, maker 20, zmiana pary co 1 h (maker z 12 h), rebalans ≤ 45 bp"
+        );
+    }
 
     #[test]
     fn variants_in_another_quote_are_shown_in_usdc() {

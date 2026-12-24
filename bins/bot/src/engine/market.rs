@@ -5,8 +5,8 @@ use account::{Bybit, Fees, Network, Okx};
 use anyhow::{Context, Result, bail};
 use venues::Venue;
 
-use super::{Accounts, Args, MAX_ROUTE_COST, Market};
-use crate::ledger::now_ms;
+use super::{Accounts, Args, DRY_JOURNAL, MAX_ROUTE_COST, Market};
+use crate::ledger::{last_pair, now_ms};
 use crate::selector;
 
 const CANDIDATES: usize = 10;
@@ -31,6 +31,7 @@ pub(super) struct Selection {
     pub(super) route_limit: f64,
     pub(super) maker: Option<(f64, f64)>,
     pub(super) any_route: bool,
+    pub(super) confirm_days: Option<f64>,
 }
 
 impl Selection {
@@ -44,7 +45,20 @@ impl Selection {
                 .switch_maker_hours
                 .map(|h| (h, args.maker_size.unwrap_or(args.size))),
             any_route: args.switch_any_route,
+            confirm_days: args.switch_confirm_days,
         }
+    }
+
+    pub(super) fn confirm_gain(&self, now_ms: f64, current: &str, best: &str) -> Option<f64> {
+        let (days, (_, size)) = (self.confirm_days?, self.maker?);
+        let ranked = selector::rank_maker(&self.scanner_dir, now_ms, days * 24.0, size);
+        let profit = |pair: &str| {
+            ranked
+                .iter()
+                .find(|c| c.pair == pair)
+                .map_or(0.0, |c| c.profit)
+        };
+        Some(profit(best) - profit(current))
     }
 
     fn min_volume(&self) -> f64 {
@@ -66,6 +80,15 @@ pub(super) async fn load_market(
 ) -> Result<Market> {
     let selection = Selection::of(args);
     let fixed = args.pair.as_deref().map(split_pair).transpose()?;
+    if let Some(pair) = resumed_pair(args, fixed.as_ref().map(|(_, q)| q.as_str())) {
+        match resume(args, accounts, &pair).await {
+            Ok(market) => {
+                println!("Para z poprzedniej sesji: {pair}.");
+                return Ok(market);
+            }
+            Err(e) => println!("Para z poprzedniej sesji {pair} niedostępna ({e:#})."),
+        }
+    }
     let pick = match (&fixed, selection.maker) {
         (Some(_), None) => None,
         _ => {
@@ -99,6 +122,27 @@ pub(super) async fn load_market(
         ),
     };
     load_pair(accounts, (base, quote), base_fee, quote_fee, args.fee_scale).await
+}
+
+fn resumed_pair(args: &Args, quote: Option<&str>) -> Option<String> {
+    if !args.switch {
+        return None;
+    }
+    last_pair(&args.data_dir.join(DRY_JOURNAL))
+        .filter(|pair| quote.is_none_or(|q| pair.split_once('/').is_some_and(|(_, own)| own == q)))
+}
+
+async fn resume(args: &Args, accounts: &Accounts, pair: &str) -> Result<Market> {
+    let (base, quote) = split_pair(pair)?;
+    let mut fees = [[None, None]; 2];
+    for (fee, asset) in fees.iter_mut().zip([&base, &quote]) {
+        match routes(accounts, asset).await {
+            Ok(found) => *fee = found,
+            Err(_) if args.switch_any_route => {}
+            Err(e) => return Err(e),
+        }
+    }
+    load_pair(accounts, (base, quote), fees[0], fees[1], args.fee_scale).await
 }
 
 fn scaled(fees: Fees, scale: f64) -> Fees {
@@ -354,6 +398,75 @@ mod tests {
         assert_eq!(variant.maker, Some((12.0, 10.0)));
         let custom = parse(&["--data-dir", "data/ab-switch", "--scanner-dir", "/srv/scan"]);
         assert_eq!(custom.scanner_dir, PathBuf::from("/srv/scan"));
+    }
+
+    #[test]
+    fn a_restarted_switching_variant_keeps_the_pair_of_the_last_session() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let dir = std::env::temp_dir().join(format!("arbibot-resume-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(DRY_JOURNAL)).unwrap();
+        let data_dir = dir.to_str().unwrap().to_owned();
+        let args = |extra: &[&str]| {
+            let mut words = vec!["bot", "--pair", "ARB/USDC", "--data-dir", &data_dir];
+            words.extend_from_slice(extra);
+            Cli::try_parse_from(words).unwrap().args
+        };
+        assert_eq!(resumed_pair(&args(&["--switch"]), Some("USDC")), None);
+        std::fs::write(
+            dir.join(DRY_JOURNAL).join("2026-12-24.jsonl"),
+            r#"{"type":"status","pair":"WLD/USDC"}"#,
+        )
+        .unwrap();
+        let resumed = resumed_pair(&args(&["--switch"]), Some("USDC"));
+        assert_eq!(resumed.as_deref(), Some("WLD/USDC"));
+        assert_eq!(resumed_pair(&args(&["--switch"]), Some("PLN")), None);
+        assert_eq!(resumed_pair(&args(&[]), Some("USDC")), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn confirmation_compares_both_pairs_over_the_longer_window() {
+        let dir = std::env::temp_dir().join(format!("arbibot-confirm-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("maker")).unwrap();
+        let now = 1_798_000_000_000.0;
+        let fill = |pair: &str, days_ago: f64, bps: f64| {
+            let ts = now - days_ago * 86_400_000.0;
+            let row = format!(
+                r#"{{"type":"fill","ts_ms":{ts},"pair":"{pair}","maker":"okx","hedge":"bybit","side":"buy","edge_bps":{bps}}}"#
+            );
+            (selector::utc_date(ts), row)
+        };
+        let mut days: HashMap<String, Vec<String>> = HashMap::new();
+        for (day, row) in [
+            fill("ETH/USDC", 0.1, 100.0),
+            fill("WLD/USDC", 3.0, 150.0),
+            fill("WLD/USDC", 9.0, 900.0),
+        ] {
+            days.entry(day).or_default().push(row);
+        }
+        for (day, rows) in days {
+            let path = dir.join("maker").join(format!("{day}.jsonl"));
+            std::fs::write(path, rows.join("\n")).unwrap();
+        }
+        let mut sel = Selection {
+            scanner_dir: dir.clone(),
+            size: 40.0,
+            min_bps: 40.0,
+            route_limit: 1.0,
+            maker: Some((12.0, 20.0)),
+            any_route: true,
+            confirm_days: Some(7.0),
+        };
+        let gain = sel.confirm_gain(now, "WLD/USDC", "ETH/USDC").unwrap();
+        assert!((gain - (0.2 - 0.3)).abs() < 1e-9, "{gain}");
+        sel.confirm_days = None;
+        assert_eq!(sel.confirm_gain(now, "WLD/USDC", "ETH/USDC"), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
