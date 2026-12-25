@@ -2,20 +2,22 @@ use serde_json::Value;
 
 use crate::ledger::now_ms;
 use crate::report::pl_time;
+use crate::selector::utc_date;
 
 const DAY_MS: f64 = 86_400_000.0;
-const KINDS: [&str; 3] = ["maker", "taker", "rebalanse"];
+const KINDS: [&str; 4] = ["maker", "taker", "rebalanse", "zmiany pary"];
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
     Maker,
     Taker,
     Rebalance,
+    Switch,
 }
 
 #[derive(Default)]
 pub(super) struct Totals {
-    by_kind: [Option<f64>; 3],
+    by_kind: [Option<f64>; 4],
     pnl: f64,
     trades: u32,
     since_ms: Option<f64>,
@@ -24,6 +26,7 @@ pub(super) struct Totals {
     pair_trades: u32,
     pair_since_ms: Option<f64>,
     events: Vec<(f64, f64)>,
+    switches: Vec<(f64, f64)>,
     first_equity: Option<f64>,
     last_equity: Option<f64>,
     last_held: Option<(f64, f64)>,
@@ -50,12 +53,7 @@ impl Totals {
                     (Some((base, mid)), Some(now)) if pair == self.pair => base * (now - mid),
                     _ => 0.0,
                 };
-                if pair != self.pair {
-                    self.pair = pair.to_owned();
-                    self.pair_pnl = 0.0;
-                    self.pair_trades = 0;
-                    self.pair_since_ms = Some(ts);
-                }
+                self.enter_pair(ts, pair);
                 self.since_ms = self.since_ms.or(Some(ts));
                 match row["equity"].as_f64() {
                     Some(equity) => self.started_with(equity, price_move),
@@ -82,8 +80,44 @@ impl Totals {
             Some("rebalance") => {
                 self.add_at(ts, Kind::Rebalance, -row["cost"].as_f64().unwrap_or(0.0))
             }
+            Some("switch") => self.switched_at(
+                ts,
+                row["to"].as_str().unwrap_or_default(),
+                row["cost"].as_f64().unwrap_or(0.0),
+            ),
             _ => {}
         }
+    }
+
+    fn enter_pair(&mut self, ts: f64, pair: &str) {
+        if pair != self.pair {
+            self.pair = pair.to_owned();
+            self.pair_pnl = 0.0;
+            self.pair_trades = 0;
+            self.pair_since_ms = Some(ts);
+        }
+    }
+
+    pub(super) fn switched(&mut self, pair: &str, cost: f64) {
+        self.switched_at(now_ms(), pair, cost);
+    }
+
+    fn switched_at(&mut self, ts: f64, pair: &str, cost: f64) {
+        self.enter_pair(ts, pair);
+        self.last_held = None;
+        if let Some(last) = &mut self.last_equity {
+            *last -= cost;
+        }
+        self.switches.push((ts, cost));
+        self.add_at(ts, Kind::Switch, -cost);
+    }
+
+    pub(super) fn switch_cost_on(&self, date: &str) -> f64 {
+        self.switches
+            .iter()
+            .filter(|(ts, _)| utc_date(*ts) == date)
+            .map(|(_, cost)| cost)
+            .sum()
     }
 
     fn started_with(&mut self, equity: f64, price_move: f64) {
@@ -112,7 +146,7 @@ impl Totals {
         self.pair_pnl += pnl;
         self.events.push((ts, pnl));
         *self.by_kind[kind as usize].get_or_insert(0.0) += pnl;
-        if !matches!(kind, Kind::Rebalance) {
+        if matches!(kind, Kind::Maker | Kind::Taker) {
             self.trades += 1;
             self.pair_trades += 1;
         }
@@ -153,8 +187,13 @@ impl Totals {
     ) -> String {
         let since = |ms: Option<f64>| ms.map_or_else(|| "?".to_owned(), |t| pl_time(t, "%d.%m"));
         let start = since(self.since_ms);
-        let mut lines = vec!["Zysk z arbitrażu (po prowizjach i rebalansach):".to_owned()];
+        let after = match self.switches.is_empty() {
+            true => "po prowizjach i rebalansach",
+            false => "po prowizjach, rebalansach i zmianach pary",
+        };
+        let mut lines = vec![format!("Zysk z arbitrażu ({after}):")];
         if let Some((pnl, trades)) = today {
+            let pnl = pnl - self.switch_cost_on(&utc_date(now));
             lines.push(format!(
                 "• dziś (od {}): {} {quote} z {trades} transakcji",
                 pl_time((now / DAY_MS).floor() * DAY_MS, "%H:%M"),
@@ -294,6 +333,46 @@ mod tests {
             json!({"type": "start", "ts_ms": t0 + 700_000.0, "pair": "ARB/USDC", "equity": 206.0, "mid": 0.106, "wallets": wallets}),
         ]);
         assert!(twice.deposits.abs() < 1e-9);
+    }
+
+    #[test]
+    fn switch_costs_lower_the_profit_and_start_the_new_pair() {
+        let day = 86_400_000.0;
+        let t0 = 1_792_000_000_000.0_f64;
+        let rows = vec![
+            json!({"type": "start", "ts_ms": t0, "pair": "ARB/USDC", "equity": 200.0, "mid": 0.1,
+                "wallets": [[500.0, 50.0], [500.0, 50.0]]}),
+            json!({"type": "maker_hedge", "ts_ms": t0 + 60_000.0, "pnl": 0.9}),
+            json!({"type": "status", "ts_ms": t0 + 120_000.0, "pnl": 0.9, "equity": 200.9, "mid": 0.1,
+                "wallets": [[500.0, 50.45], [500.0, 50.45]]}),
+            json!({"type": "switch", "ts_ms": t0 + 2.0 * day, "from": "ARB/USDC", "to": "WLD/USDC", "cost": 0.4}),
+            json!({"type": "start", "ts_ms": t0 + 2.0 * day + 30_000.0, "pair": "WLD/USDC", "equity": 200.5, "mid": 1.0,
+                "wallets": [[50.0, 50.25], [50.0, 50.25]]}),
+            json!({"type": "trade", "ts_ms": t0 + 2.0 * day + 60_000.0, "pnl": 0.1}),
+        ];
+        let mut totals = Totals::from_ledger(rows);
+        assert!((totals.pnl - 0.6).abs() < 1e-9 && totals.trades == 2);
+        assert!(totals.deposits.abs() < 1e-9, "{}", totals.deposits);
+        let now = t0 + 2.0 * day + 90_000.0;
+        let text = totals.summary_at("USDC", Some(200.6), Some((0.1, 1)), now);
+        for line in [
+            "Zysk z arbitrażu (po prowizjach, rebalansach i zmianach pary):",
+            "): -0.3000 USDC z 1 transakcji",
+            "• 7 dni: +0.6000 USDC",
+            "• w tym: maker +0.9000, taker +0.1000, zmiany pary -0.4000 USDC",
+            "• na WLD/USDC od",
+            ": -0.3000 USDC z 1 transakcji",
+            "• zysk z arbitrażu: +0.60 USDC",
+            "• zmiana cen monet: +0.00 USDC",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        assert!((totals.switch_cost_on(&utc_date(now)) - 0.4).abs() < 1e-9);
+        assert_eq!(totals.switch_cost_on(&utc_date(t0)), 0.0);
+
+        totals.switched("ENA/USDC", 0.2);
+        assert!((totals.pnl - 0.4).abs() < 1e-9 && totals.trades == 2);
+        assert_eq!((totals.pair.as_str(), totals.pair_trades), ("ENA/USDC", 0));
     }
 
     #[test]

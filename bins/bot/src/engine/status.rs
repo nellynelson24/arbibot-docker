@@ -96,7 +96,7 @@ impl Engine {
             self.tell(format!(
                 "Dzień {} (UTC) zakończony: wynik {} {} z {} transakcji.\n\n{}",
                 self.day,
-                signed(self.day_pnl, 4),
+                signed(self.day_pnl - self.totals.switch_cost_on(&self.day), 4),
                 self.market.quote,
                 self.day_trades,
                 self.totals.summary(&self.market.quote, equity, None)

@@ -208,6 +208,7 @@ impl Engine {
         self.stats.switches += 1;
         self.stats.switch_cost += cost;
         self.stats.pnl -= cost;
+        self.totals.switched(&pick.pair, cost);
         self.armed = [true; 2];
         let line = format!(
             "zmiana pary {from} → {}: koszt {cost:.4} {}",

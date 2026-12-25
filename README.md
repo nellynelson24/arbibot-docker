@@ -84,6 +84,8 @@ Od 1.16.0 ranking makera w raporcie i wybór pary z `--switch-maker-hours` używ
 
 Od 1.16.1 wariant z `--switch` po restarcie wraca do pary z poprzedniej sesji (ostatni wiersz `switch`, `start` albo `status` w dzienniku). Wcześniej każdy restart wybierał parę od nowa, bez wiersza `switch` i bez kosztu, więc wynik wariantu był zawyżony. Gdy tej pary nie da się wczytać, wybór działa jak dotąd; żeby zacząć od zera, podaj nowy `--data-dir`. Salda na sucho nadal zaczynają się po równo przy każdym starcie. Wiersz `start` ma też `hedge_while_paused`, `hedge_leftovers`, `rebalance_strict` i `switch_confirm_days`, a raport pokazuje je w ustawieniach.
 
+Od 1.16.2 podsumowanie na starcie, w `/stan` i na koniec dnia odejmuje koszt zmian pary (pozycja „zmiany pary” w rozbiciu, koszt zaliczony do nowej pary). Wcześniej koszt trafiał do „zmiany cen monet”, więc zysk wariantów z `--switch` był zawyżony; raport dzienny liczył go poprawnie. Dzienny limit straty działa bez zmian i nadal nie obejmuje kosztu zmian pary.
+
 ```bash
 docker compose exec live bot report
 ```
